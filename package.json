@@ -1,0 +1,21 @@
+{
+  "name": "techub-rss-client",
+  "version": "1.0.0",
+  "description": "调用 Techub RSS 接口并解析文章与快讯",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "start": "node index.js",
+    "rss": "node index.js",
+    "bot": "node telegrambot.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.3.1",
+    "fast-xml-parser": "^4.3.2",
+    "ioredis": "^5.3.2",
+    "node-telegram-bot-api": "^0.66.0",
+    "redis": "^5.11.0",
+    "socks-proxy-agent": "^7.0.0",
+    "undici": "^6.23.0"
+  }
+}
