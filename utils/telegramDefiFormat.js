@@ -3,16 +3,10 @@
  * 用于 /protocols、/chains 等，让列表更清晰、有层次、带 emoji
  */
 
+import { escapeHtml } from './telegramFormatters.js';
+
 const SEP = '──────────────────';
 const MAX_MESSAGE_LENGTH = 4080;
-
-function escapeHtml(s) {
-  if (s == null || s === '') return '';
-  return String(s)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-}
 
 /** 只保留安全可打印字符，避免 API 返回异常字符导致 Telegram 报错 */
 function safeStr(s, maxLen = 50) {

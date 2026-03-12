@@ -2,12 +2,12 @@
   "name": "techub-rss-client",
   "version": "1.0.0",
   "description": "调用 Techub RSS 接口并解析文章与快讯",
-  "main": "index.js",
+  "main": "app.js",
   "type": "module",
   "scripts": {
-    "start": "node index.js",
-    "rss": "node index.js",
-    "bot": "node telegrambot.js"
+    "start": "node app.js",
+    "bot": "node app.js",
+    "distribution": "node services/distribution.js"
   },
   "dependencies": {
     "dotenv": "^16.3.1",

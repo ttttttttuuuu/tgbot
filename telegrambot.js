@@ -1,17 +1,28 @@
 /**
- * Telegram Bot：自动评论、转发、回复、推送
- * 推送内容由外部 API 提供，通过 pushNews() 传入
+ * Telegram Bot：命令、回复、转发、推送
+ * 业务数据来自 api/* 与 utils/*，此处仅保留 Telegram 相关逻辑
  */
 
 import 'dotenv/config';
 import TelegramBot from 'node-telegram-bot-api';
-import { fetchRssCached, RSS_URLS, getTestRedisMessage } from './index.js';
-import { getProtocols, getChainsRanking, getProtocolTvl, getProtocol, compareProtocols} from './api/defiLlamer.js';
+import { SocksProxyAgent } from 'socks-proxy-agent';
+import { fetchRssCached, RSS_URLS } from './api/techhub.js';
+import { getTestRedisMessage } from './redis.js';
+import { getProtocols, getChainsRanking, getProtocolTvl, getProtocol, compareProtocols } from './api/defiLlamer.js';
 import { formatProtocolsMessage, formatChainsMessage } from './utils/telegramDefiFormat.js';
 import { getTokenLiquidityAndVolume, getPair as dexGetPair, searchDex } from './api/dexScreener.js';
-import { getTokenSecurity, getNftSecurity, getAddressSecurity } from './api/GoPlusSecurity.js';
+import { getTokenSecurity, getNftSecurity, getAddressSecurity } from './api/goPlusSecurity.js';
 import { resolveChainId } from './utils/chainResolver.js';
-import { SocksProxyAgent }  from 'socks-proxy-agent';
+import {
+  escapeHtml,
+  formatTvlShort,
+  formatUsdShort,
+  formatRssItemCaption,
+  formatPushMessage,
+  buildDexSearchMessage,
+  DEX_PAGE_SIZE,
+} from './utils/telegramFormatters.js';
+import { logInfo, logWarn, logError } from './utils/logger.js';
 
 
 // 从环境变量读取，未设置时用空字符串（仅初始化时不发请求）
@@ -26,6 +37,15 @@ const DEFAULT_REPLY_MODE = process.env.TELEGRAM_AUTO_REPLY_MODE !== 'off';
 /** 两步命令待输入状态：chatId -> { command, at }，5 分钟过期 */
 const PENDING_TTL_MS = 5 * 60 * 1000;
 const pendingByChat = new Map();
+
+/**
+ * 简单限流：按用户维度（from.id）限制 10 次/分钟
+ * - 目的：避免被刷导致 Telegram 429、外部 API 打爆、日志爆量
+ * - 策略：滑动窗口近似（固定窗口计数），足够轻量
+ */
+const RATE_LIMIT_MAX = Number(process.env.TELEGRAM_RATE_LIMIT_MAX || 10);
+const RATE_LIMIT_WINDOW_MS = Number(process.env.TELEGRAM_RATE_LIMIT_WINDOW_MS || 60 * 1000);
+const rateByUser = new Map(); // userId -> { startAt, count }
 
 function setPending(chatId, command) {
   pendingByChat.set(chatId, { command, at: Date.now() });
@@ -42,24 +62,9 @@ function clearPending(chatId) {
   pendingByChat.delete(chatId);
 }
 
-function formatTvlShort(v) {
-  if (v == null || Number.isNaN(Number(v))) return '-';
-  const n = Number(v);
-  return n >= 1e9 ? (n / 1e9).toFixed(2) + 'B' : (n / 1e6).toFixed(2) + 'M';
-}
-function formatUsdShort(v) {
-  if (v == null || Number.isNaN(Number(v))) return '-';
-  const n = Number(v);
-  if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
-  if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
-  if (n >= 1e3) return (n / 1e3).toFixed(2) + 'K';
-  return n.toFixed(2);
-}
-
 let bot = null;
 
 // ---------- DEXScreener 搜索翻页（单条消息内翻页） ----------
-const DEX_PAGE_SIZE = 5;
 const DEX_SESSION_TTL_MS = 10 * 60 * 1000;
 const dexSearchSessions = new Map(); // key: `${chatId}:${messageId}` -> { q, pairs, page, at }
 let dexSessionCleanerStarted = false;
@@ -75,41 +80,109 @@ function startDexSessionCleaner() {
   }, 60 * 1000);
 }
 
-function buildDexSearchMessage(q, pairs, page) {
-  const total = pairs.length;
-  const totalPages = Math.max(1, Math.ceil(total / DEX_PAGE_SIZE));
-  const p = Math.min(Math.max(0, page), totalPages - 1);
-  const start = p * DEX_PAGE_SIZE;
-  const slice = pairs.slice(start, start + DEX_PAGE_SIZE);
-  const lines = slice.map((it, idx) => {
-    const i = start + idx + 1;
-    const sym = `${escapeHtml(it.baseSymbol || '?')}/${escapeHtml(it.quoteSymbol || '?')}`;
-    const liq = formatUsdShort(it.liquidityUsd);
-    const vol = formatUsdShort(it.volume?.h24);
-    const chain = escapeHtml(it.chainId || '');
-    const url = it.url ? `<a href="${it.url}">打开</a>` : '';
-    // 两行展示，减少“密密麻麻”
-    return (
-      `${i}. <b>${sym}</b> · <code>${chain}</code>\n` +
-      `   LP <code>$${liq}</code>  ·  V24 <code>$${vol}</code>  ${url}`
-    );
-  });
-  const text =
-    `<b>🔎 DEXScreener Search</b>\n` +
-    `关键词：<code>${escapeHtml(q)}</code>\n` +
-    `<i>第 ${p + 1}/${totalPages} 页 · 共 ${total} 条</i>\n\n` +
-    (lines.length ? lines.join('\n\n') : '暂无数据');
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
 
-  const keyboard = {
-    inline_keyboard: [
-      [
-        { text: '⬅️ 上一页', callback_data: 'dexs:prev' },
-        { text: `第 ${p + 1}/${totalPages} 页`, callback_data: 'dexs:noop' },
-        { text: '下一页 ➡️', callback_data: 'dexs:next' },
-      ],
-    ],
+function getTelegramRetryAfterSec(err) {
+  // node-telegram-bot-api 错误对象通常包含 response.body.parameters.retry_after
+  const retryAfter = err?.response?.body?.parameters?.retry_after;
+  const n = Number(retryAfter);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function isRetryableTelegramError(err) {
+  const code = err?.code;
+  const msg = String(err?.message || '');
+  // 网络抖动/临时错误（经验规则）
+  if (code === 'ETIMEDOUT' || code === 'ECONNRESET' || code === 'EAI_AGAIN' || code === 'ENOTFOUND') return true;
+  if (msg.includes('socket hang up') || msg.includes('network') || msg.includes('timed out')) return true;
+  return false;
+}
+
+/**
+ * 发送消息的统一重试封装：指数退避 + 处理 429 retry_after
+ * - 避免瞬时网络抖动导致消息丢失
+ * - 避免 429 直接失败，按 Telegram 建议等待后重试
+ */
+async function withTelegramRetry(opName, ctx, fn, { maxAttempts = 3, baseDelayMs = 350 } = {}) {
+  const start = Date.now();
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fn();
+      logInfo(opName, { ...ctx, attempt, durationMs: Date.now() - start });
+      return res;
+    } catch (err) {
+      lastErr = err;
+      const retryAfterSec = getTelegramRetryAfterSec(err);
+      const is429 = err?.response?.statusCode === 429 || String(err?.message || '').includes('429');
+      const retryable = is429 || isRetryableTelegramError(err);
+      logWarn(`${opName}_failed`, {
+        ...ctx,
+        attempt,
+        retryable,
+        statusCode: err?.response?.statusCode,
+        code: err?.code,
+        message: String(err?.message || ''),
+        retry_after: retryAfterSec,
+      });
+      if (!retryable || attempt >= maxAttempts) break;
+      const backoff = Math.min(4000, baseDelayMs * Math.pow(2, attempt - 1));
+      const waitMs = retryAfterSec ? Math.min(120000, (retryAfterSec + 1) * 1000) : backoff;
+      await sleep(waitMs);
+    }
+  }
+  logError(`${opName}_giving_up`, { ...ctx, durationMs: Date.now() - start, message: String(lastErr?.message || '') });
+  throw lastErr;
+}
+
+function hitRateLimit(userId) {
+  if (!userId) return false;
+  const now = Date.now();
+  const v = rateByUser.get(userId);
+  if (!v || now - v.startAt >= RATE_LIMIT_WINDOW_MS) {
+    rateByUser.set(userId, { startAt: now, count: 1 });
+    return false;
+  }
+  v.count += 1;
+  rateByUser.set(userId, v);
+  return v.count > RATE_LIMIT_MAX;
+}
+
+function wrapWithRateLimit(command, handler) {
+  return async (msg, matchOrCq) => {
+    // onText: (msg, match)；callback_query: (cq)
+    const isCallback = command === 'callback_query';
+    const from = isCallback ? msg?.from : msg?.from;
+    const userId = from?.id ? String(from.id) : '';
+    const chatId = isCallback ? msg?.message?.chat?.id : msg?.chat?.id;
+    const ctx = { command, chatId, userId };
+    if (hitRateLimit(userId)) {
+      try {
+        const b = getBot();
+        await withTelegramRetry(
+          'sendMessage_rate_limited',
+          ctx,
+          () => b.sendMessage(chatId, '操作太频繁，请稍后再试', { parse_mode: 'HTML' }),
+          { maxAttempts: 2 }
+        );
+      } catch (e) {
+        // 限流提示失败不再抛出，避免把 handler 链路打断成报错风暴
+        logWarn('rate_limit_notice_failed', { ...ctx, message: String(e?.message || '') });
+      }
+      return;
+    }
+    const t0 = Date.now();
+    try {
+      const res = await handler(msg, matchOrCq);
+      logInfo('command_ok', { ...ctx, durationMs: Date.now() - t0 });
+      return res;
+    } catch (e) {
+      logError('command_failed', { ...ctx, durationMs: Date.now() - t0, message: String(e?.message || '') });
+      throw e;
+    }
   };
-  return { text, reply_markup: keyboard };
 }
 
 /** 根据 TELEGRAM_PROXY 生成 request 选项（HTTP 或 SOCKS5 代理） */
@@ -121,7 +194,7 @@ function getRequestOptions() {
       // const { SocksProxyAgent } = require('socks-proxy-agent');
       return { agent: new SocksProxyAgent(PROXY_URL), timeout: 60000 };
     } catch (e) {
-      console.warn('TELEGRAM_PROXY 为 SOCKS 但未安装 socks-proxy-agent，请执行: npm install socks-proxy-agent');
+      logWarn('proxy_socks_agent_missing', { hint: 'TELEGRAM_PROXY 为 SOCKS 但未安装 socks-proxy-agent，请执行: npm install socks-proxy-agent' });
       return { proxy: PROXY_URL, timeout: 60000 };
     }
   }
@@ -145,9 +218,12 @@ export function initBot(token = BOT_TOKEN, opts = {}) {
   };
   bot = new TelegramBot(token, { ...defaultOpts, ...opts });
   bot.on('polling_error', (err) => {
-    console.error('[polling_error]', err.message || err);
+    logError('polling_error', { message: String(err?.message || err) });
     if (err.code === 'EFATAL' && !PROXY_URL) {
-      console.error('提示: 若处于无法直连 Telegram 的网络，请设置 TELEGRAM_PROXY（如 http://127.0.0.1:7890）');
+      logWarn('proxy_hint', { hint: '若处于无法直连 Telegram 的网络，请设置 TELEGRAM_PROXY（如 http://127.0.0.1:7890）' });
+    }
+    if (String(err.message || '').includes('401') || String(err.message || '').includes('Unauthorized')) {
+      logWarn('token_hint', { hint: '401 表示 Token 无效。请检查 .env 中 TELEGRAM_BOT_TOKEN 是否正确，或到 @BotFather 重新生成 token。' });
     }
   });
   registerHandlers(bot);
@@ -173,12 +249,18 @@ export function getBot() {
  */
 export async function reply(chatId, messageId, text, options = {}) {
   const b = getBot();
-  return b.sendMessage(chatId, text, {
-    reply_to_message_id: messageId,
-    parse_mode: options.parse_mode || 'HTML',
-    disable_web_page_preview: options.disable_web_page_preview ?? true,
-    ...options,
-  });
+  return withTelegramRetry(
+    'sendMessage_reply',
+    { chatId },
+    () =>
+      b.sendMessage(chatId, text, {
+        reply_to_message_id: messageId,
+        parse_mode: options.parse_mode || 'HTML',
+        disable_web_page_preview: options.disable_web_page_preview ?? true,
+        ...options,
+      }),
+    { maxAttempts: 3 }
+  );
 }
 
 // ---------- 自动评论 ----------
@@ -205,7 +287,12 @@ export async function autoComment(chatId, messageId, commentText, options = {}) 
  */
 export async function forwardMessage(targetChatId, fromChatId, messageId, options = {}) {
   const b = getBot();
-  return b.forwardMessage(targetChatId, fromChatId, messageId, options);
+  return withTelegramRetry(
+    'forwardMessage',
+    { targetChatId, fromChatId, messageId },
+    () => b.forwardMessage(targetChatId, fromChatId, messageId, options),
+    { maxAttempts: 3 }
+  );
 }
 
 /**
@@ -216,7 +303,12 @@ export async function forwardMessages(targetChatId, fromChatId, messageIds, opti
   const results = [];
   for (const mid of messageIds) {
     try {
-      const msg = await b.forwardMessage(targetChatId, fromChatId, mid, options);
+      const msg = await withTelegramRetry(
+        'forwardMessage_batch',
+        { targetChatId, fromChatId, messageId: mid },
+        () => b.forwardMessage(targetChatId, fromChatId, mid, options),
+        { maxAttempts: 3 }
+      );
       results.push({ messageId: mid, success: true, result: msg });
     } catch (err) {
       results.push({ messageId: mid, success: false, error: err.message });
@@ -250,17 +342,25 @@ export async function pushToChat(chatId, content, options = {}) {
   };
   if (content.image) {
     try {
-      return await b.sendPhoto(chatId, content.image, {
-        caption: text,
-        parse_mode: sendOpts.parse_mode,
-        ...sendOpts,
-      });
+      return await withTelegramRetry(
+        'sendPhoto_push',
+        { chatId },
+        () =>
+          b.sendPhoto(chatId, content.image, {
+            caption: text,
+            parse_mode: sendOpts.parse_mode,
+            ...sendOpts,
+          }),
+        { maxAttempts: 3 }
+      );
     } catch (e) {
       // 图片发送失败时 fallback 为纯文本
-      return b.sendMessage(chatId, text, sendOpts);
+      return withTelegramRetry('sendMessage_push_fallback', { chatId }, () => b.sendMessage(chatId, text, sendOpts), {
+        maxAttempts: 3,
+      });
     }
   }
-  return b.sendMessage(chatId, text, sendOpts);
+  return withTelegramRetry('sendMessage_push', { chatId }, () => b.sendMessage(chatId, text, sendOpts), { maxAttempts: 3 });
 }
 
 /**
@@ -270,73 +370,30 @@ export async function pushToChat(chatId, content, options = {}) {
  */
 export async function pushNews(content) {
   if (!PUSH_CHAT_IDS.length) {
-    console.warn('未配置 TELEGRAM_PUSH_CHAT_IDS，跳过推送');
+    logWarn('push_skipped_no_chat_ids', {});
     return [];
   }
-  const results = [];
-  for (const chatId of PUSH_CHAT_IDS) {
-    try {
-      const result = await pushToChat(chatId, content);
-      results.push({ chatId, success: true, result });
-    } catch (err) {
-      results.push({ chatId, success: false, error: err.message });
+  /**
+   * 有限并发推送：避免 chatId 很多时“串行太慢”，同时也避免并发过高触发 429
+   * 默认每批 5 个（可用环境变量 TELEGRAM_PUSH_CONCURRENCY 调整）
+   */
+  const concurrency = Math.max(1, Number(process.env.TELEGRAM_PUSH_CONCURRENCY || 5));
+  const results = new Array(PUSH_CHAT_IDS.length);
+  let idx = 0;
+  const worker = async () => {
+    while (idx < PUSH_CHAT_IDS.length) {
+      const i = idx++;
+      const chatId = PUSH_CHAT_IDS[i];
+      try {
+        const result = await pushToChat(chatId, content);
+        results[i] = { chatId, success: true, result };
+      } catch (err) {
+        results[i] = { chatId, success: false, error: err.message };
+      }
     }
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, PUSH_CHAT_IDS.length) }, () => worker()));
   return results;
-}
-
-/**
- * 将资讯对象格式化为推送文案（HTML）
- */
-function formatPushMessage(content) {
-  const title = content.title || '无标题';
-  const link = content.link ? `\n🔗 <a href="${content.link}">阅读全文</a>` : '';
-  const desc = content.description
-    ? `\n\n${escapeHtml(String(content.description).slice(0, 300))}${content.description.length > 300 ? '...' : ''}`
-    : '';
-  const meta = [content.pubDate, content.author].filter(Boolean).join(' · ');
-  const metaLine = meta ? `\n\n<em>${escapeHtml(meta)}</em>` : '';
-  return `<b>${escapeHtml(title)}</b>${link}${desc}${metaLine}`;
-}
-
-function escapeHtml(s) {
-  if (s == null || s === '') return '';
-  return String(s)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-}
-
-/** 清理 RSS 内容：去标签、解码 HTML 实体、合并空白、截断到约 maxLen 字 */
-function cleanRssContent(raw, maxLen = 60) {
-  if (raw == null || raw === '') return '';
-  let s = typeof raw === 'string' ? raw : (raw['#text'] ?? '');
-  s = s.replace(/<[^>]+>/g, '');
-  s = s
-    .replace(/&#x0?A;?/gi, '\n')
-    .replace(/&#x0?9;?/gi, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(parseInt(n, 10)))
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, n) => String.fromCharCode(parseInt(n, 16)));
-  s = s.replace(/\s+/g, ' ').trim();
-  if (s.length <= maxLen) return s;
-  return s.slice(0, maxLen) + '…';
-}
-
-/** 将单条 RSS item 格式化为 TG 文案（标题 + 链接） */
-function formatRssItemCaption(item) {
-  const title = (cleanRssContent(item.title, 500) || '无标题').trim();
-  const link = item.link || '';
-  const lines = [
-    `<b>${escapeHtml(title)}</b>`,
-    '',
-    link ? `🔗 <a href="${link}">阅读全文</a>` : '',
-  ].filter(Boolean);
-  return lines.join('\n');
 }
 
 /** 向会话发送单条 RSS（有图发图+caption，无图发纯文案） */
@@ -344,9 +401,11 @@ async function sendOneRssItem(b, chatId, item) {
   const caption = formatRssItemCaption(item);
   const opts = { parse_mode: 'HTML', disable_web_page_preview: false };
   if (item.image) {
-    await b.sendPhoto(chatId, item.image, { caption, ...opts });
+    await withTelegramRetry('sendPhoto_rss', { chatId }, () => b.sendPhoto(chatId, item.image, { caption, ...opts }), {
+      maxAttempts: 3,
+    });
   } else {
-    await b.sendMessage(chatId, caption, opts);
+    await withTelegramRetry('sendMessage_rss', { chatId }, () => b.sendMessage(chatId, caption, opts), { maxAttempts: 3 });
   }
 }
 
@@ -360,17 +419,26 @@ async function handleRssCommand(b, msg, opts) {
   const { loadingText, emptyText, logLabel, url } = opts;
   const chatId = msg.chat.id;
   try {
-    await b.sendMessage(chatId, loadingText, { parse_mode: 'HTML' });
+    await withTelegramRetry('sendMessage_rss_loading', { chatId, command: logLabel }, () => b.sendMessage(chatId, loadingText, { parse_mode: 'HTML' }), {
+      maxAttempts: 3,
+    });
     const { items } = await fetchRssCached(url);
     if (!items || items.length === 0) {
-      await b.sendMessage(chatId, emptyText, { parse_mode: 'HTML' });
+      await withTelegramRetry('sendMessage_rss_empty', { chatId, command: logLabel }, () => b.sendMessage(chatId, emptyText, { parse_mode: 'HTML' }), {
+        maxAttempts: 3,
+      });
       return;
     }
     await sendOneRssItem(b, chatId, items[0]);
   } catch (e) {
     const reason = e.message || String(e);
-    console.error(`[ ${logLabel} 获取失败 ]`, reason, e.stack || '');
-    await b.sendMessage(chatId, '❌ 获取失败: ' + reason, { parse_mode: 'HTML' });
+    logError('rss_command_failed', { command: logLabel, chatId, message: reason });
+    const friendly = reason.includes('aborted') || reason.includes('AbortError') || reason.includes('timeout')
+      ? '服务暂时繁忙（请求超时），请稍后再试。'
+      : '服务暂时繁忙，请稍后再试。';
+    await withTelegramRetry('sendMessage_rss_error', { chatId, command: logLabel }, () => b.sendMessage(chatId, '❌ ' + friendly, { parse_mode: 'HTML' }), {
+      maxAttempts: 3,
+    });
   }
 }
 
@@ -721,7 +789,7 @@ async function handlePendingParam(b, chatId, text) {
 
   } catch (e) {
     const reason = e.message || String(e);
-    console.error(`[ DefiLlama ${command} 失败 ]`, reason);
+    logError('pending_command_failed', { command, chatId, message: reason });
     await sendErr('获取失败: ' + reason);
     return true;
   }
@@ -734,7 +802,7 @@ function registerHandlers(b) {
   if (!b) return;
 
   // 内联按钮：DEXScreener 搜索翻页
-  b.on('callback_query', async (cq) => {
+  b.on('callback_query', wrapWithRateLimit('callback_query', async (cq) => {
     try {
       const data = cq.data || '';
       if (!data.startsWith('dexs:')) return;
@@ -744,13 +812,15 @@ function registerHandlers(b) {
       const key = `${chatId}:${messageId}`;
       const session = dexSearchSessions.get(key);
       if (!session) {
-        await b.answerCallbackQuery(cq.id, { text: '已过期，请重新 /dex_search', show_alert: false });
+        await withTelegramRetry('answerCallbackQuery_expired', { chatId, messageId }, () => b.answerCallbackQuery(cq.id, { text: '已过期，请重新 /dex_search', show_alert: false }), {
+          maxAttempts: 3,
+        });
         return;
       }
 
       const action = data.slice('dexs:'.length);
       if (action === 'noop') {
-        await b.answerCallbackQuery(cq.id);
+        await withTelegramRetry('answerCallbackQuery_noop', { chatId, messageId }, () => b.answerCallbackQuery(cq.id), { maxAttempts: 3 });
         return;
       }
 
@@ -759,11 +829,15 @@ function registerHandlers(b) {
       if (action === 'prev') nextPage = session.page - 1;
       if (action === 'next') nextPage = session.page + 1;
       if (nextPage < 0) {
-        await b.answerCallbackQuery(cq.id, { text: '已经是第一页', show_alert: false });
+        await withTelegramRetry('answerCallbackQuery_first', { chatId, messageId }, () => b.answerCallbackQuery(cq.id, { text: '已经是第一页', show_alert: false }), {
+          maxAttempts: 3,
+        });
         return;
       }
       if (nextPage > totalPages - 1) {
-        await b.answerCallbackQuery(cq.id, { text: '已经是最后一页', show_alert: false });
+        await withTelegramRetry('answerCallbackQuery_last', { chatId, messageId }, () => b.answerCallbackQuery(cq.id, { text: '已经是最后一页', show_alert: false }), {
+          maxAttempts: 3,
+        });
         return;
       }
 
@@ -772,35 +846,55 @@ function registerHandlers(b) {
       dexSearchSessions.set(key, session);
 
       const { text: newText, reply_markup } = buildDexSearchMessage(session.q, session.pairs, session.page);
-      await b.editMessageText(newText, {
-        chat_id: chatId,
-        message_id: messageId,
-        parse_mode: 'HTML',
-        disable_web_page_preview: true,
-        reply_markup,
-      });
-      await b.answerCallbackQuery(cq.id);
+      await withTelegramRetry(
+        'editMessageText_dex_page',
+        { chatId, messageId, page: session.page },
+        () =>
+          b.editMessageText(newText, {
+            chat_id: chatId,
+            message_id: messageId,
+            parse_mode: 'HTML',
+            disable_web_page_preview: true,
+            reply_markup,
+          }),
+        { maxAttempts: 3 }
+      );
+      await withTelegramRetry('answerCallbackQuery_ok', { chatId, messageId }, () => b.answerCallbackQuery(cq.id), { maxAttempts: 3 });
     } catch (e) {
-      console.error('[callback_query dex_search]', e.message || e);
-      try { await b.answerCallbackQuery(cq.id, { text: '操作失败', show_alert: false }); } catch {}
+      logError('callback_query_dex_search_failed', { message: String(e?.message || e) });
+      try {
+        await withTelegramRetry('answerCallbackQuery_failed', {}, () => b.answerCallbackQuery(cq.id, { text: '操作失败', show_alert: false }), { maxAttempts: 2 });
+      } catch {}
     }
-  });
+  }));
 
   // /^\/start(?:\s|$)/
-  b.onText("/start", (msg) => {
+  b.onText("/start", wrapWithRateLimit('/start', (msg) => {
     const chatId = msg.chat.id;
-    b.sendMessage(
-      chatId,
-      '👋 你好！本机器人支持：\n• 回复：对消息进行回复\n• 转发：将消息转发到指定会话\n• 推送：接收资讯并推送到订阅列表\n\n发送 /help 查看命令。',
-      { parse_mode: 'HTML' }
+    return withTelegramRetry(
+      'sendMessage_start',
+      { chatId },
+      () =>
+        b.sendMessage(
+          chatId,
+          '👋 <b>Techub News</b>\n\n' +
+            '边看资讯边抽盲盒，定制周边等你赢！\n\n' +
+            '前有比特币，今有 OpenClaw\n\n' +
+            '发送 /help 查看全部命令。',
+          { parse_mode: 'HTML' }
+        ),
+      { maxAttempts: 3 }
     );
-  });
+  }));
 // /^\/help(?:\s|$)/
-  b.onText("/help", (msg) => {
+  b.onText("/help", wrapWithRateLimit('/help', (msg) => {
     const chatId = msg.chat.id;
-    b.sendMessage(
-      chatId,
-      '📌 命令说明：\n' +
+    return withTelegramRetry(
+      'sendMessage_help',
+      { chatId },
+      () => b.sendMessage(
+        chatId,
+        '📌 命令说明：\n' +
         '/start - 欢迎语\n' +
         '/help - 本帮助\n\n' +
         '📰 Techub RSS\n' +
@@ -823,150 +917,167 @@ function registerHandlers(b) {
         '🧰 其它\n' +
         '/test - 测试 Redis\n' +
         '/push 标题|链接|描述 - 测试推送',
-      { parse_mode: 'HTML' }
+        { parse_mode: 'HTML' }
+      ),
+      { maxAttempts: 3 }
     );
-  });
+  }));
 
   // /news：拉取一条文章（走 Redis 缓存）
-  b.onText(/^\/news(?:\s|$)/, (msg) =>
+  b.onText(/^\/news(?:\s|$)/, wrapWithRateLimit('/news', (msg) =>
     handleRssCommand(b, msg, {
       loadingText: '正在获取文章…',
       emptyText: '暂无文章。',
       logLabel: '/news',
       url: RSS_URLS.articles,
     })
-  );
+  ));
 
   // /flash：拉取一条快讯（走 Redis 缓存）
-  b.onText(/^\/flash(?:\s|$)/, (msg) =>
+  b.onText(/^\/flash(?:\s|$)/, wrapWithRateLimit('/flash', (msg) =>
     handleRssCommand(b, msg, {
       loadingText: '正在获取快讯…',
       emptyText: '暂无快讯。',
       logLabel: '/flash',
       url: RSS_URLS.newsFlashes,
     })
-  );
+  ));
 
   // /protocols：DeFi 协议 TVL 列表（DefiLlama，用 utils/telegramDefiFormat 美化）
-  b.onText(/^\/protocols(?:\s|$)/, async (msg) => {
+  b.onText(/^\/protocols(?:\s|$)/, wrapWithRateLimit('/protocols', async (msg) => {
     const chatId = msg.chat.id;
     try {
-      await b.sendMessage(chatId, '⏳ 正在拉取协议列表…', { parse_mode: 'HTML' });
+      await withTelegramRetry('sendMessage_loading_protocols', { chatId }, () => b.sendMessage(chatId, '⏳ 正在拉取协议列表…', { parse_mode: 'HTML' }), { maxAttempts: 3 });
       const list = await getProtocols();
       const text = formatProtocolsMessage(list, 15);
-      await b.sendMessage(chatId, text, { parse_mode: 'HTML', disable_web_page_preview: true });
+      await withTelegramRetry('sendMessage_protocols', { chatId }, () => b.sendMessage(chatId, text, { parse_mode: 'HTML', disable_web_page_preview: true }), { maxAttempts: 3 });
     } catch (e) {
       const reason = e.message || String(e);
-      console.error('[ /protocols 失败 ]', reason);
-      await b.sendMessage(chatId, '❌ 获取失败: ' + reason, { parse_mode: 'HTML' });
+      logError('protocols_failed', { chatId, message: reason });
+      const friendly = reason.includes('aborted') || reason.includes('AbortError') || reason.includes('timeout')
+        ? '服务暂时繁忙（请求超时），请稍后再试。'
+        : '服务暂时繁忙，请稍后再试。';
+      await withTelegramRetry('sendMessage_protocols_error', { chatId }, () => b.sendMessage(chatId, '❌ ' + friendly, { parse_mode: 'HTML' }), { maxAttempts: 3 });
     }
-  });
+  }));
 
   // /chains：链 TVL 排名（DefiLlama，用 utils/telegramDefiFormat 美化）
-  b.onText(/^\/chains(?:\s|$)/, async (msg) => {
+  b.onText(/^\/chains(?:\s|$)/, wrapWithRateLimit('/chains', async (msg) => {
     const chatId = msg.chat.id;
     try {
-      await b.sendMessage(chatId, '⏳ 正在拉取链排名…', { parse_mode: 'HTML' });
+      await withTelegramRetry('sendMessage_loading_chains', { chatId }, () => b.sendMessage(chatId, '⏳ 正在拉取链排名…', { parse_mode: 'HTML' }), { maxAttempts: 3 });
       const list = await getChainsRanking();
       const text = formatChainsMessage(list, 15);
-      await b.sendMessage(chatId, text, { parse_mode: 'HTML', disable_web_page_preview: true });
+      await withTelegramRetry('sendMessage_chains', { chatId }, () => b.sendMessage(chatId, text, { parse_mode: 'HTML', disable_web_page_preview: true }), { maxAttempts: 3 });
     } catch (e) {
       const reason = e.message || String(e);
-      console.error('[ /chains 失败 ]', reason);
-      await b.sendMessage(chatId, '❌ 获取失败: ' + reason, { parse_mode: 'HTML' });
+      logError('chains_failed', { chatId, message: reason });
+      const friendly = reason.includes('aborted') || reason.includes('AbortError') || reason.includes('timeout')
+        ? '服务暂时繁忙（请求超时），请稍后再试。'
+        : '服务暂时繁忙，请稍后再试。';
+      await withTelegramRetry('sendMessage_chains_error', { chatId }, () => b.sendMessage(chatId, '❌ ' + friendly, { parse_mode: 'HTML' }), { maxAttempts: 3 });
     }
-  });
+  }));
 
   // ---------- 两步命令：第一次返回提示与 example，用户再次发参数后才调 API ----------
   const twoStep = (cmd, question, example) => (msg) => {
     setPending(msg.chat.id, cmd);
-    b.sendMessage(msg.chat.id, question + '\n\n<code>' + example + '</code>', { parse_mode: 'HTML' });
+    return withTelegramRetry(
+      'sendMessage_two_step_prompt',
+      { chatId: msg.chat.id, command: cmd },
+      () => b.sendMessage(msg.chat.id, question + '\n\n<code>' + example + '</code>', { parse_mode: 'HTML' }),
+      { maxAttempts: 3 }
+    );
   };
 
-  b.onText(/^\/protocol_tvl(?:\s|$)/, twoStep('protocol_tvl', '📌 请输入要查询的<b>协议 slug</b>（仅英文标识），发送一条消息即可。', 'aave'));
-  b.onText(/^\/protocol(?:\s|$)/, twoStep('protocol', '📌 请输入要查询的<b>协议 slug</b>，获取该协议详情。', 'aave'));
-  b.onText(/^\/compare_protocols(?:\s|$)/, twoStep('compare_protocols', '📌 请输入多个<b>协议 slug</b>，用逗号或空格分隔，最多 5 个。', 'aave, uniswap, lido'));
+  b.onText(/^\/protocol_tvl(?:\s|$)/, wrapWithRateLimit('/protocol_tvl', twoStep('protocol_tvl', '📌 请输入要查询的<b>协议 slug</b>（仅英文标识），发送一条消息即可。', 'aave')));
+  b.onText(/^\/protocol(?:\s|$)/, wrapWithRateLimit('/protocol', twoStep('protocol', '📌 请输入要查询的<b>协议 slug</b>，获取该协议详情。', 'aave')));
+  b.onText(/^\/compare_protocols(?:\s|$)/, wrapWithRateLimit('/compare_protocols', twoStep('compare_protocols', '📌 请输入多个<b>协议 slug</b>，用逗号或空格分隔，最多 5 个。', 'aave, uniswap, lido')));
 
   // DEXScreener（两步）
   b.onText(
     /^\/dex_token(?:\s|$)/,
-    twoStep(
+    wrapWithRateLimit('/dex_token', twoStep(
       'dex_token',
       '📌 请输入 <b>chainId</b> 和 <b>tokenAddress</b>（空格分隔），查询 Token 总流动性与 24h 成交量。',
       'ethereum 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
-    )
+    ))
   );
   b.onText(
     /^\/dex_pair(?:\s|$)/,
-    twoStep(
+    wrapWithRateLimit('/dex_pair', twoStep(
       'dex_pair',
       '📌 请输入 <b>chainId</b> 和 <b>pairAddress</b>（空格分隔），查询该 Pair 的流动性与成交量。',
       'ethereum 0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc'
-    )
+    ))
   );
   b.onText(
     /^\/dex_search(?:\s|$)/,
-    twoStep(
+    wrapWithRateLimit('/dex_search', twoStep(
       'dex_search',
       '📌 请输入关键词/符号/合约地址，搜索交易对（返回前 5 条）。',
       '例：PEPE / ETH/USDT'
-    )
+    ))
   );
 
   // GoPlus Token Security（两步）
   b.onText(
     /^\/token_security(?:\s|$)/,
-    twoStep(
+    wrapWithRateLimit('/token_security', twoStep(
       'token_security',
       '📌 请输入 <b>链名</b> 或 <b>chain_id</b> + 空格 + <b>token_address</b>，进行安全检查。',
       '例：Ethereum 0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc\n例：1 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
-    )
+    ))
   );
   // GoPlus NFT Security（两步）
   b.onText(
     /^\/nft_security(?:\s|$)/,
-    twoStep(
+    wrapWithRateLimit('/nft_security', twoStep(
       'nft_security',
       '📌 请输入 <b>链名</b> 或 <b>chain_id</b> + 空格 + <b>NFT 合约地址</b>（可选再跟 token_id）。',
       '例：Ethereum 0x57f1887a8BF19b14fC0dF6Fd9B2acc9Af147eA85'
-    )
+    ))
   );
   // GoPlus Address Security（两步）
   b.onText(
     /^\/address_security(?:\s|$)/,
-    twoStep(
+    wrapWithRateLimit('/address_security', twoStep(
       'address_security',
       '📌 请输入要检测的 <b>钱包/合约地址</b>（仅地址即可，无需 chain_id）。',
       '例：0x16Af29b7eFbf019ef30aae9023A5140c012374A5'
-    )
+    ))
   );
 
   // /test：测 Redis
-  b.onText(/^\/test(?:\s|$)/, async (msg) => {
+  b.onText(/^\/test(?:\s|$)/, wrapWithRateLimit('/test', async (msg) => {
     const chatId = msg.chat.id;
     try {
       const text = await getTestRedisMessage();
-      await b.sendMessage(chatId, text, { parse_mode: 'HTML' });
+      await withTelegramRetry('sendMessage_test', { chatId }, () => b.sendMessage(chatId, text, { parse_mode: 'HTML' }), { maxAttempts: 3 });
     } catch (e) {
-      await b.sendMessage(chatId, '❌ 测试失败: ' + (e.message || String(e)), { parse_mode: 'HTML' });
+      const reason = e.message || String(e);
+      logError('test_failed', { chatId, message: reason });
+      await withTelegramRetry('sendMessage_test_error', { chatId }, () => b.sendMessage(chatId, '❌ 服务暂时繁忙，请稍后再试。', { parse_mode: 'HTML' }), { maxAttempts: 3 });
     }
-  });
+  }));
 
   // 测试推送：/push 标题|链接|描述
-  b.onText(/^\/push\s+(.+)/, async (msg, match) => {
+  b.onText(/^\/push\s+(.+)/, wrapWithRateLimit('/push', async (msg, match) => {
     const chatId = msg.chat.id;
     const raw = match[1].trim();
     const [title = '测试', link = '', description = ''] = raw.split('|').map((s) => s.trim());
     try {
       await pushToChat(chatId, { title, link: link || undefined, description });
-      b.sendMessage(chatId, '✅ 推送测试已发送。');
+      await withTelegramRetry('sendMessage_push_ack', { chatId }, () => b.sendMessage(chatId, '✅ 推送测试已发送。'), { maxAttempts: 3 });
     } catch (e) {
-      b.sendMessage(chatId, '❌ 推送失败: ' + e.message);
+      const reason = e.message || String(e);
+      logError('push_test_failed', { chatId, message: reason });
+      await withTelegramRetry('sendMessage_push_ack_error', { chatId }, () => b.sendMessage(chatId, '❌ 服务暂时繁忙，请稍后再试。'), { maxAttempts: 3 });
     }
-  });
+  }));
 
   // 任意消息：先检查是否为两步命令的参数，再考虑自动回复「收到」
-  b.on('message', async (msg) => {
+  b.on('message', wrapWithRateLimit('message', async (msg) => {
     const text = msg.text;
     const chatId = msg.chat.id;
     if (text && !text.startsWith('/')) {
@@ -975,18 +1086,11 @@ function registerHandlers(b) {
     }
     if (!DEFAULT_REPLY_MODE) return;
     if (!text || text.startsWith('/')) return;
-    b.sendMessage(chatId, '模拟自动回复: 后续可传给AI进行处理', { reply_to_message_id: msg.message_id });
-  });
-}
-
-// ---------- 若直接运行此文件：仅检查 token 并启动 polling ----------
-
-const isMain = process.argv[1]?.endsWith('telegrambot.js');
-if (isMain) {
-  if (!BOT_TOKEN) {
-    console.error('请设置环境变量 TELEGRAM_BOT_TOKEN');
-    process.exit(1);
-  }
-  initBot(BOT_TOKEN, { polling: true });
-  console.log('Telegram Bot 已启动（polling）。按 Ctrl+C 退出。');
+    await withTelegramRetry(
+      'sendMessage_auto_reply',
+      { chatId, userId: msg?.from?.id ? String(msg.from.id) : '' },
+      () => b.sendMessage(chatId, '测试自动回复，后续可调用AI模型/自建数据库', { reply_to_message_id: msg.message_id }),
+      { maxAttempts: 3 }
+    );
+  }));
 }
