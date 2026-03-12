@@ -90,48 +90,48 @@ JSON
   ]
 }
 
-. 关键需求实现要点
+4 关键需求实现要点
 
-Kafka 管理订阅
-Producer 负责从 PG / API 拉取 → 写入 Kafka
-Consumer Group 实现负载均衡与水平扩展
-建议分区 Key = subscription_id，保证同一订阅内容顺序消费
+    1.Kafka 管理订阅
+        Producer 负责从 PG / API 拉取 → 写入 Kafka
+        Consumer Group 实现负载均衡与水平扩展
+        建议分区 Key = subscription_id，保证同一订阅内容顺序消费
 
-分发 + 状态反馈
-推送成功/失败后，汇总结果
-优先方式：直接 HTTP POST 回调到后端（最简单）
-备选方式：写入 distribution-acks Topic，后端另起 Consumer 消费
+    2.分发 + 状态反馈
+        推送成功/失败后，汇总结果
+        优先方式：直接 HTTP POST 回调到后端（最简单）
+        备选方式：写入 distribution-acks Topic，后端另起 Consumer 消费
 
-用户限制 & 崩溃处理
-Redis 限流：user:<user_id>:msg_count + sliding window / token bucket
-崩溃恢复：Docker + restart: always 或 K8s liveness probe
-重试：指数退避 + 最大重试次数 → DLQ
-监控：Kafka lag、推送错误率、限流触发率
+    3.用户限制 & 崩溃处理
+        Redis 限流：user:<user_id>:msg_count + sliding window / token bucket
+        崩溃恢复：Docker + restart: always 或 K8s liveness probe
+        重试：指数退避 + 最大重试次数 → DLQ
+        监控：Kafka lag、推送错误率、限流触发率
 
-消息来源多样
-PG Producer：定时任务（每 1-5min）查询 WHERE updated_at > last_checked
-API Producer：Webhook 接收 或 定时 polling
-统一格式后写入 Kafka
+    4.消息来源多样
+        PG Producer：定时任务（每 1-5min）查询 WHERE updated_at > last_checked
+        API Producer：Webhook 接收 或 定时 polling
+        统一格式后写入 Kafka
 
-关键字自动回复
-Redis 缓存关键字列表（key: keywords:latest，TTL 5-10min）
-Bot 收到非命令消息 → 查 Redis → 匹配成功则回复
-后端修改关键字 → 发布事件（可选 Kafka topic: config-updated）或 Bot 定时刷新
+    5.关键字自动回复
+        Redis 缓存关键字列表（key: keywords:latest，TTL 5-10min）
+        Bot 收到非命令消息 → 查 Redis → 匹配成功则回复
+        后端修改关键字 → 发布事件（可选 Kafka topic: config-updated）或 Bot 定时刷新
 
-Redis 使用建议
-必须用：用户限流、关键字缓存
-推荐用：Bot 会话状态、订阅配置快照、最近推送记录（防重复）
+    6.Redis 使用建议
+        必须用：用户限流、关键字缓存
+        推荐用：Bot 会话状态、订阅配置快照、最近推送记录（防重复）
 
-高级功能预留
-自动拉群：监听 chat_join_request → 根据规则 approve（需 Bot 有权限）
-未来 RSS：新增 Consumer 从 Kafka 消费 → 生成 RSS feed 文件/服务
-多平台：targets 增加 "rss"、"discord" 等字段
+    7.高级功能预留
+        自动拉群：监听 chat_join_request → 根据规则 approve（需 Bot 有权限）
+        未来 RSS：新增 Consumer 从 Kafka 消费 → 生成 RSS feed 文件/服务
+        多平台：targets 增加 "rss"、"discord" 等字段
 
-稳定性 & 长期维护
-配置驱动：关键字、限额规则、推送模板均从后端动态拉取
-热更新：Bot 定时（每 3-10min）刷新 Redis 配置
-模块化：推送逻辑、限流中间件、关键字匹配器独立模块
-日志结构化 + Trace ID（event_id）贯穿全程
+    8.稳定性 & 长期维护
+        配置驱动：关键字、限额规则、推送模板均从后端动态拉取
+        热更新：Bot 定时（每 3-10min）刷新 Redis 配置
+        模块化：推送逻辑、限流中间件、关键字匹配器独立模块
+        日志结构化 + Trace ID（event_id）贯穿全程
 
 
 5. 技术选型建议（2026 年主流稳定方案）
